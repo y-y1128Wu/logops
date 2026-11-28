@@ -1,0 +1,23 @@
+services:
+  web:
+    build: .
+    image: logops-web:1.0
+    container_name: logops-web
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      - ./data/logs:/data/logs
+      - ./out:/out:ro
+      - ./conf/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - logops-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+networks:
+  logops-net:
+    driver: bridge
