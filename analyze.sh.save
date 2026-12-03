@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# =============================================================================
+# analyze.sh —— 访问日志分析（课程设计 M2，负责人：脚本开发 B）
+#
+# 用法:
+#   ./analyze.sh --log data/logs/access.log --top 10 --out out
+#
+# 输出:
+#   out/report.md     给人看的 Markdown 报告（6 类指标）
+#   out/summary.csv   给 Excel / 看板用的汇总表（UTF-8 带 BOM）
+#
+# 退出码:
+#   0  成功（含"日志为空"：那是业务状态，不是脚本故障）
+#   1  运行错误（文件不存在、目录不可写、缺少依赖……）
+#   2  参数错误（缺参、未知参数、--top 非法）
+# =============================================================================
+
+# -e 任一命令失败即退出；-u 引用未定义变量即报错；-o pipefail 管道中任一段失败即失败
+set -euo pipefail
+# 只按换行和 Tab 分词：路径里带空格时不会被意外拆开
+IFS=$'\n\t'
+
+VERSION="1.0.0"
+# 脚本自己所在目录的绝对路径（$0 可能是 ./analyze.sh，也可能是不带路径的命令名）
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+
+# 默认值按"脚本所在目录"来算：cron 的工作目录是 $HOME，写死相对路径会把报告丢到别处
+# --log 是必填项：验收清单第 4 条要求"缺参打印用法并 exit 2"，所以不给它默认值
+LOG="${LOG_FILE:-}"
+TOP="${TOP_N:-10}"
+OUT="${OUT_DIR:-$SCRIPT_DIR/out}"
+
+# ------------------------------- 日志与报错 ---------------------------------
+
+log()  { printf '[%s] %s\n'      "$(date +%T)" "$*"; }
+warn() { printf '[%s] 警告: %s\n' "$(date +%T)" "$*" >&2; }
+die()  { printf '[%s] 错误: %s\n' "$(date +%T)" "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+用法: analyze.sh [选项]
+
+选项:
+  --log PATH   待分析的日志文件（必填，支持 .gz）
+  --top N      榜单条数，正整数（默认 10）
+  --out DIR    报告输出目录（默认 <脚本目录>/out）
+  -h, --help   显示本帮助并退出
+
+指标:
+  总请求数 / 独立 IP 数 / TOP N URL / 状态码分布 / 5xx 明细 / 按小时请求趋势
+
+退出码:
+  0 成功   1 运行错误   2 参数错误
+USAGE
+}
+
+# 参数错误：先报错，再把用法打到 stderr，最后 exit 2（验收清单第 4 项）
+die_usage() {
+  printf '[%s] 参数错误: %s\n\n' "$(date +%T)" "$*" >&2
+  usage >&2
+  exit 2
+}
+
+# 依赖检查：缺什么就明确说缺什么，然后 exit 1（验收清单第 3 项）
+need() { command -v "$1" >/dev/null 2>&1 || die "缺少依赖命令: $1"; }
+
+# 状态码 → 中文含义：报告里光有数字没人看得懂，加一列让报告能直接交
+http_meaning() {
+  case "$1" in
+    200) printf '正常' ;;
+    201) printf '已创建' ;;
+    204) printf '无内容' ;;
+    206) printf '部分内容' ;;
+    301) printf '永久重定向' ;;
+    302) printf '临时重定向' ;;
+    304) printf '缓存未修改' ;;
+    400) printf '请求参数错误' ;;
+    401) printf '未认证' ;;
+    403) printf '禁止访问' ;;
+    404) printf '页面不存在' ;;
+    408) printf '请求超时' ;;
+    429) printf '请求过于频繁' ;;
+    499) printf '客户端主动断开' ;;
+    500) printf '服务器内部错误' ;;
+    502) printf '网关错误' ;;
+    503) printf '服务不可用' ;;
+    504) printf '网关超时' ;;
+    *)   printf '其他' ;;
+  esac
+}
+
+# ------------------------------- 参数解析 -----------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --log)  [[ $# -ge 2 ]] || die_usage "--log 需要一个文件路径"; LOG="$2"; shift 2 ;;
+    --top)  [[ $# -ge 2 ]] || die_usage "--top 需要一个数字";     TOP="$2"; shift 2 ;;
+    --out)  [[ $# -ge 2 ]] || die_usage "--out 需要一个目录";     OUT="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die_usage "未知参数: $1（用 --help 查看用法）" ;;
+  esac
+done
+
+# ------------------------------- 前置校验 -----------------------------------
+
+# --log 必填：没给就按"参数缺失"处理，打印用法并 exit 2
+[[ -n "$LOG" ]] || die_usage "缺少必填参数 --log（用 --help 查看用法）"
+
+[[ "$TOP" =~ ^[1-9][0-9]*$ ]] || die_usage "--top 必须是正整数，收到: $TOP"
+[[ -e "$LOG" ]] || die "日志文件不存在: $LOG"
+[[ -f "$LOG" ]] || die "不是普通文件: $LOG"
+[[ -r "$LOG" ]] || die "日志文件不可读（检查权限）: $LOG"
+[[ -s "$LOG" ]] || warn "日志文件是空文件: $LOG"
+
+for c in awk sort uniq wc zcat tr du date; do need "$c"; done
+
+mkdir -p -- "$OUT" || die "无法创建输出目录: $OUT"
+[[ -w "$OUT" ]] || die "输出目录不可写: $OUT"
+
+# 统一的日志读取入口：zcat -f 对普通文件原样输出、对 .gz 自动解压；
+# tr -d '\r' 去掉 Windows 换行，否则从 Windows 拷来的日志最后一段字段会带 \r，状态码就对不上。
+log_lines() { zcat -f -- "$LOG" | tr -d '\r'; }
+
+REPORT="$OUT/report.md"
+CSV="$OUT/summary.csv"
+TMP_REPORT="$OUT/.report.md.$$"
+TMP_CSV="$OUT/.summary.csv.$$"
+# 无论成功、失败还是 Ctrl-C，都清掉临时文件，不留垃圾
+trap 'rm -f -- "$TMP_REPORT" "$TMP_CSV"' EXIT
+
+# ------------------------------- 指标计算 -----------------------------------
+# 口径统一为 nginx combined 格式（9 个字段）：
+#   $1 客户端IP  $4 [时间  $7 请求URL  $9 状态码
+
+START_TS=$SECONDS
+
+# 1) 总请求数：只数非空行（空行不是请求）
+total=$(log_lines | awk 'NF' | wc -l | tr -d ' ')
+
+# 2) 字段不足 9 个的行 = 写坏的行（例如容器被杀时写了半行），单独统计并如实报告
+bad=$(log_lines | awk 'NF && NF < 9' | wc -l | tr -d ' ')
+
+# 3) 独立 IP 数
+ips=$(log_lines | awk 'NF { print $1 }' | sort -u | wc -l | tr -d ' ')
+
+# 4) TOP N URL：awk 计数 → sort 排序（次数降序、URL 升序，保证同样输入永远同样输出）
+top_rows=$(log_lines \
+  | awk 'NF >= 7 && $7 != "-" { c[$7]++ } END { for (u in c) printf "%d\t%s\n", c[u], u }' \
+  | sort -k1,1nr -k2,2)
+
+# 5) 状态码分布（只认三位数字，防止半行把空字符串也算成一个状态码）
+status_rows=$(log_lines \
+  | awk 'NF >= 9 && $9 ~ /^[0-9][0-9][0-9]$/ { c[$9]++ } END { for (s in c) printf "%s %d\n", s, c[s] }' \
+  | sort -k2,2nr -k1,1n)
+
+# 6) 5xx 明细：总数、按 URL、按状态码、最近 5 条原始记录
+n5xx=$(log_lines | awk 'NF >= 9 && $9 ~ /^5/' | wc -l | tr -d ' ')
+err_rows=$(log_lines \
+  | awk 'NF >= 9 && $9 ~ /^5/ { c[$7]++ } END { for (u in c) printf "%d\t%s\n", c[u], u }' \
+  | sort -k1,1nr -k2,2)
+err_codes=$(log_lines \
+  | awk 'NF >= 9 && $9 ~ /^5/ { c[$9]++ } END { for (s in c) printf "%s %d\n", s, c[s] }' \
+  | sort -k1,1n)
+recent5=$(log_lines | awk 'NF >= 9 && $9 ~ /^5/' | tail -n 5)
+
+# 7) 按小时趋势：$4 形如 [10/Oct/2026:13:55:36，按冒号切开的第 2 段就是小时
+hourly=$(log_lines \
+  | awk 'NF >= 4 && $4 ~ /^\[/ {
+           n = split($4, t, ":")
+           if (n >= 2 && t[2] ~ /^[0-9][0-9]$/) c[t[2]]++
+         }
+         END { for (i = 0; i < 24; i++) { k = sprintf("%02d", i); printf "%s %d\n", k, c[k] + 0 } }')
+
+# 8) 日志时间范围（取首条/末条的时间字段；不用 exit 提前退出，避免管道被 SIGPIPE 打断）
+first_ts=$(log_lines | awk 'NF >= 4 && $4 ~ /^\[/ && !seen { print substr($4, 2); seen = 1 }')
+last_ts=$(log_lines  | awk 'NF >= 4 && $4 ~ /^\[/ { t = substr($4, 2) } END { print t }')
+first_ts=${first_ts:--}
+last_ts=${last_ts:--}
+
+# ------------------------------- 报告排版 -----------------------------------
+# 设计原则：awk 只负责"算数"，bash 负责"排版"——两边职责分清楚，缺数时才好加判断。
+
+# 除数为 0 的保护：日志为空时用 1 兜底，报告里就不会出现 nan/awk: division by zero
+total_guard=$(( total > 0 ? total : 1 ))
+
+# 时间趋势柱状图：40 格宽度按峰值等比缩放，非零但不足一格的最少给 1 格
+max_hour=$(printf '%s\n' "$hourly" | awk '{ if ($2 > m) m = $2 } END { print m + 0 }')
+active_hours=0
+peak_hour="-"
+peak_count=0
+hourly_body=""
+while IFS=' ' read -r h c; do
+  [[ -z "$h" ]] && continue
+  if (( c > 0 )); then active_hours=$(( active_hours + 1 )); fi
+  if (( c > peak_count )); then peak_count=$c; peak_hour=$h; fi
+  len=0
+  if (( max_hour > 0 && c > 0 )); then
+    len=$(( c * 40 / max_hour ))
+    if (( len == 0 )); then len=1; fi
+  fi
+  printf -v bar '%*s' "$len" ''
+  bar=${bar// /#}
+  printf -v row '| %s 时 | %d | %s |' "$h" "$c" "$bar"
+  hourly_body+="$row"$'\n'
+done <<<"$hourly"
+
+# 状态码分布表（带中文含义与占比）
+status_body=""
+while IFS=' ' read -r sc cnt; do
+  [[ -z "$sc" ]] && continue
+  pct=$(awk -v c="$cnt" -v t="$total_guard" 'BEGIN { printf "%.2f", c * 100 / t }')
+  printf -v row '| %s | %d | %s%% | %s |' "$sc" "$cnt" "$pct" "$(http_meaning "$sc")"
+  status_body+="$row"$'\n'
+done <<<"$status_rows"
+
+# TOP N 表（排名 | URL | 请求数 | 占比）
+top_body=$(printf '%s\n' "$top_rows" \
+  | awk -v n="$TOP" -v t="$total_guard" 'NR <= n && NF {
+      i = index($0, "\t")
+      if (i == 0) next
+      cnt = substr($0, 1, i - 1) + 0
+      url = substr($0, i + 1)
+      printf "| %d | `%s` | %d | %.2f%% |\n", NR, url, cnt, cnt * 100.0 / t
+    }')
+
+# 5xx 按 URL 汇总（最多 10 条）
+err_top_body=$(printf '%s\n' "$err_rows" \
+  | awk 'NR <= 10 && NF {
+      i = index($0, "\t")
+      if (i == 0) next
+      cnt = substr($0, 1, i - 1) + 0
+      url = substr($0, i + 1)
+      printf "| %d | `%s` | %d |\n", NR, url, cnt
+    }')
+
+# 5xx 按状态码汇总（带中文含义）
+err_codes_body=""
+while IFS=' ' read -r sc cnt; do
+  [[ -z "$sc" ]] && continue
+  printf -v row '| %s | %s | %d |' "$sc" "$(http_meaning "$sc")" "$cnt"
+  err_codes_body+="$row"$'\n'
+done <<<"$err_codes"
+
+# 最近 5 条 5xx 原始记录
+if [[ -n "$recent5" ]]; then
+  recent5_block="$recent5"
+else
+  recent5_block="（本次分析没有 5xx 记录）"
+fi
+
+# 5xx 占比
+if (( total > 0 )); then
+  pct5=$(awk -v n="$n5xx" -v t="$total" 'BEGIN { printf "%.2f%%", n * 100 / t }')
+else
+  pct5="0.00%"
+fi
+
+now=$(date '+%Y-%m-%d %H:%M:%S %z')
+host=$(uname -n)
+log_size=$(du -h -- "$LOG" | cut -f1)
+# 核对命令里要嵌入的真实路径（包一层单引号，带空格也能直接粘贴执行）
+LOG_Q="'${LOG}'"
+
+# ------------------------------- 生成 report.md ------------------------------
+
+{
+  printf '# 访问日志分析报告\n\n'
+  printf '| 项目 | 值 |\n'
+  printf '| --- | --- |\n'
+  printf '| 日志文件 | `%s` |\n' "$LOG"
+  printf '| 文件大小 | %s |\n' "$log_size"
+  printf '| 生成时间 | %s |\n' "$now"
+  printf '| 分析主机 | %s |\n' "$host"
+  printf '| 脚本版本 | analyze.sh v%s |\n' "$VERSION"
+  printf '| TOP N | %s |\n' "$TOP"
+  printf '| 日志时间范围 | %s ~ %s |\n' "$first_ts" "$last_ts"
+  printf '\n'
+
+  printf '## 1. 总览\n\n'
+  printf '| 指标 | 数值 |\n'
+  printf '| --- | --- |\n'
+  printf '| 总请求数 | %d |\n' "$total"
+  printf '| 独立 IP 数 | %s |\n' "$ips"
+  printf '| 平均每 IP 请求数 | %s |\n' "$(awk -v t="$total" -v i="$ips" 'BEGIN { printf "%.1f", (i > 0 ? t / i : 0) }')"
+  printf '| 5xx 错误数 | %s |\n' "$n5xx"
+  printf '| 5xx 占比 | %s |\n' "$pct5"
+  printf '| 活跃小时数 | %d / 24 |\n' "$active_hours"
+  printf '| 峰值小时 | %s 时（%d 次请求） |\n' "$peak_hour" "$peak_count"
+  printf '| 无法解析行数 | %s |\n' "$bad"
+  printf '\n'
+
+  printf '## 2. TOP %s URL\n\n' "$TOP"
+  printf '| 排名 | URL | 请求数 | 占比 |\n'
+  printf '| --- | --- | --- | --- |\n'
+  if [[ -n "$top_body" ]]; then printf '%s\n' "$top_body"; else printf '| - | （无数据） | 0 | 0.00%% |\n'; fi
+  printf '\n'
+
+  printf '## 3. 状态码分布\n\n'
+  printf '| 状态码 | 请求数 | 占比 | 含义 |\n'
+  printf '| --- | --- | --- | --- |\n'
+  if [[ -n "$status_body" ]]; then printf '%s' "$status_body"; else printf '| - | 0 | 0.00%% | （无数据） |\n'; fi
+  printf '\n'
+
+  printf '## 4. 5xx 错误明细\n\n'
+  printf '5xx 总数：**%s**（占全部请求 %s）\n\n' "$n5xx" "$pct5"
+  printf '### 4.1 按状态码\n\n'
+  printf '| 状态码 | 含义 | 次数 |\n'
+  printf '| --- | --- | --- |\n'
+  if [[ -n "$err_codes_body" ]]; then printf '%s' "$err_codes_body"; else printf '| - | （无 5xx） | 0 |\n'; fi
+  printf '\n'
+  printf '### 4.2 按 URL（前 10）\n\n'
+  printf '| 排名 | URL | 5xx 次数 |\n'
+  printf '| --- | --- | --- |\n'
+  if [[ -n "$err_top_body" ]]; then printf '%s\n' "$err_top_body"; else printf '| - | （无 5xx） | 0 |\n'; fi
+  printf '\n'
+  printf '### 4.3 最近 5 条 5xx 原始记录\n\n'
+  printf '```text\n%s\n```\n\n' "$recent5_block"
+
+  printf '## 5. 按小时请求趋势\n\n'
+  printf '| 小时 | 请求数 | 趋势 |\n'
+  printf '| --- | --- | --- |\n'
+  printf '%s' "$hourly_body"
+  printf '\n'
+
+  printf '## 6. 手工核对命令\n\n'
+  printf '报告里的每个数字都可以用下面命令复算（.gz 文件也适用，`zcat -f` 会自动解压）：\n\n'
+  printf '```bash\n'
+  printf '# 1) 总请求数\n'
+  printf 'zcat -f -- %s | awk '"'"'NF'"'"' | wc -l\n' "$LOG_Q"
+  printf '# 2) 独立 IP 数\n'
+  printf 'zcat -f -- %s | awk '"'"'{print $1}'"'"' | sort -u | wc -l\n' "$LOG_Q"
+  printf '# 3) TOP %s URL\n' "$TOP"
+  printf 'zcat -f -- %s | awk '"'"'{print $7}'"'"' | sort | uniq -c | sort -rn | head -%s\n' "$LOG_Q" "$TOP"
+  printf '# 4) 状态码分布\n'
+  printf 'zcat -f -- %s | awk '"'"'{print $9}'"'"' | sort | uniq -c | sort -rn\n' "$LOG_Q"
+  printf '# 5) 5xx 总数\n'
+  printf 'zcat -f -- %s | awk '"'"'$9 ~ /^5/'"'"' | wc -l\n' "$LOG_Q"
+  printf '# 6) 每小时请求数\n'
+  printf 'zcat -f -- %s | awk '"'"'$4 ~ /^\\[/ {split($4,a,":"); if (a[2] ~ /^[0-9][0-9]$/) print a[2]}'"'"' | sort | uniq -c\n' "$LOG_Q"
+  printf '```\n\n'
+  printf '%s\n\n' '---'
+  printf '本报告由 `analyze.sh` 自动生成，请勿手工编辑；重新执行脚本会整体覆盖。\n'
+} > "$TMP_REPORT"
+
+# ------------------------------- 生成 summary.csv ----------------------------
+# 带 UTF-8 BOM（\xef\xbb\xbf）：没有 BOM 时 Excel 会把中文读成乱码，这是"CSV 能打开"的隐藏考点
+# 多个区块用空行分隔：同一个文件既能给人看，也能被 grep/awk/看板直接切块读取
+
+{
+  printf '\xef\xbb\xbf'
+  printf '指标,数值\n'
+  printf '总请求数,%d\n' "$total"
+  printf '独立IP数,%s\n' "$ips"
+  printf '5xx错误数,%s\n' "$n5xx"
+  printf '5xx占比,%s\n' "$pct5"
+  printf '活跃小时数,%d\n' "$active_hours"
+  printf '峰值小时,%s\n' "$peak_hour"
+  printf '无法解析行数,%s\n' "$bad"
+  printf '\n排名,URL,请求数\n'
+  printf '%s\n' "$top_rows" \
+    | awk -v n="$TOP" 'NR <= n && NF {
+        i = index($0, "\t")
+        if (i == 0) next
+        # URL 里可能有逗号，字段统一加双引号，Excel 才不会被多出来的逗号拆列
+        printf "%d,\"%s\",%s\n", NR, substr($0, i + 1), substr($0, 1, i - 1)
+      }'
+  printf '\n状态码,请求数\n'
+  printf '%s\n' "$status_rows" | awk 'NF == 2 { printf "%s,%s\n", $1, $2 }'
+  printf '\n小时,请求数\n'
+  printf '%s\n' "$hourly" | awk 'NF == 2 { printf "%s,%s\n", $1, $2 }'
+} > "$TMP_CSV"
+
+# ------------------------------- 落盘 + 控制台摘要 ---------------------------
+# 先写临时文件再 mv：mv 在同一文件系统内是原子操作，deploy.sh 不会读到写了一半的报告
+
+mv -f -- "$TMP_REPORT" "$REPORT"
+mv -f -- "$TMP_CSV" "$CSV"
+
+ELAPSED=$(( SECONDS - START_TS ))
+
+log "分析完成（耗时 ${ELAPSED}s）"
+printf '  日志文件 : %s\n' "$LOG"
+printf '  总请求   : %s\n' "$total"
+printf '  独立 IP  : %s\n' "$ips"
+printf '  5xx      : %s (%s)\n' "$n5xx" "$pct5"
+printf '  报告     : %s\n' "$REPORT"
+printf '  汇总     : %s\n' "$CSV"
