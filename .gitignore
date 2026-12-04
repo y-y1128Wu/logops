@@ -7,6 +7,7 @@
 # 环境文件（含随机密码），只提交 .env.example
 /.env
 /.env.bak.*
+/.env.tmp*
 
 # 报告输出目录（analyze.sh 生成，每次运行都会变）
 /out/*
