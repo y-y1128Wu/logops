@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# init.sh —— logops 初始化（M1）
+# init.sh —— logops 初始化（M1，第 2 周完善版）
 #
 #   1) 依赖检查：bash / docker（含 compose v2）/ awk / sed / grep
 #   2) 目录创建：data/logs  out  conf（幂等，已存在不报错）
-#   3) 配置生成：.env.example -> .env，首次生成时写入随机 db 密码
-#   4) 幂等保护：已存在的 .env 不覆盖；只有 --force 才重建且先备份
+#   3) 配置生成：.env.example -> .env，自动填充随机密码占位符
+#   4) 配置校验：8 个冻结变量齐全、取值合法（与 C/D 的读取口径一致）
+#   5) 幂等保护：已存在的 .env 不覆盖；仅 --force 重建且先备份
 #
-# 路径/变量名/退出码遵循《表1 接口冻结值》，改动前先发接口变更。
+# 接口依据《表1 接口冻结值》：路径、变量名、退出码不得擅自变更。
 # 退出码：0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
 # =============================================================================
 set -euo pipefail
@@ -34,18 +35,27 @@ usage() {
   cat <<EOF
 用法: ./${SCRIPT_NAME} [选项]
 
-初始化 logops 运行环境：检查依赖、创建目录、由 .env.example 生成 .env。
+初始化 logops 运行环境：检查依赖、创建目录、由 ${ENV_TEMPLATE} 生成 ${ENV_FILE}。
+本脚本可重复执行：${ENV_FILE} 已存在时只校验、不修改。
 
 选项:
   -h, --help    显示本帮助并退出
-  -f, --force   重建 .env（旧文件备份为 .env.bak.<时间戳>）
-  -q, --quiet   精简输出：只打印致命错误（适合 cron / CI 调用）
+  -f, --force   重建 ${ENV_FILE}（旧文件先备份为 ${ENV_FILE}.bak.<时间戳>）
+  -q, --quiet   精简输出：只打印错误（适合 cron / CI 调用）
+
+生成的目录:
+  ${LOG_DIR}/   原始/模拟访问日志目录（数据与巡检负责人 D 交付）
+  ${OUT_DIR}/           报告输出目录（report.md、summary.csv、alert.log）
+  ${CONF_DIR}/          配置目录（nginx.conf、crontab 模板，由 C/D 交付）
+
+冻结变量（共 ${#REQUIRED_KEYS[@]} 个，与 C、D 共用）:
+  WEB_PORT LOG_FILE SAMPLE_LOG OUT_DIR TOP_N DISK_THRESHOLD MEM_THRESHOLD ALERT_LOG
 
 说明:
-  * 不带参数执行是幂等操作：已存在的 .env 不会被覆盖，可反复执行。
-  * 目录: ${LOG_DIR}  ${OUT_DIR}  ${CONF_DIR}
-  * 配置: ${ENV_TEMPLATE} -> ${ENV_FILE}（权限 600）
-  * 依赖: bash docker(compose v2) awk sed grep
+  * 首次生成 ${ENV_FILE} 时，值为 __RANDOM__ 或形如 *_PASSWORD= 的占位符
+    会自动填入 32 位十六进制随机串；随机值不会打印到终端。
+  * 缺少 ${ACCESS_LOG} 只警告、不阻塞（由 D 负责放入模拟日志）。
+  * 从 Windows 拷贝来的脚本可能丢失执行位，本脚本会补 chmod +x。
 
 退出码: 0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
 EOF
@@ -59,15 +69,15 @@ ts() {
 log() {
   local now
   now="$(ts)"
-  if (( QUIET == 0 )); then
+  if ((QUIET == 0)); then
     printf '[%s] %s\n' "$now" "$*"
   fi
 }
 
 warn() {
-  if (( QUIET == 0 )); then
-    local now
-    now="$(ts)"
+  local now
+  now="$(ts)"
+  if ((QUIET == 0)); then
     printf '[%s] 警告: %s\n' "$now" "$*" >&2
   fi
 }
@@ -91,7 +101,7 @@ err() {
 need() {
   local cmd="$1"
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    die "缺少依赖: ${cmd}，请先安装后重试（Ubuntu: sudo apt-get install -y ${cmd}）"
+    die "缺少依赖: ${cmd}，请先安装后重试"
   fi
 }
 
@@ -104,16 +114,20 @@ check_deps() {
   if ! docker compose version >/dev/null 2>&1; then
     die "缺少 docker compose v2，请安装 docker-compose-plugin 后重试"
   fi
-  log "依赖检查通过"
+  log "依赖检查通过（bash / docker compose v2 / awk / sed / grep）"
 }
 
-# 生成 32 位十六进制随机串：优先 openssl，退化为 /dev/urandom
+# 生成 32 位十六进制随机串：优先 openssl，失败则退化为 /dev/urandom
 gen_password() {
+  local secret=""
   if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16
-  else
-    od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+    secret="$(openssl rand -hex 16 2>/dev/null || true)"
   fi
+  if [[ -z $secret ]] && [[ -r /dev/urandom ]]; then
+    secret="$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  fi
+  [[ -n $secret ]] || die "随机密码生成失败（openssl / /dev/urandom 均不可用）"
+  printf '%s' "$secret"
 }
 
 ensure_dirs() {
@@ -122,10 +136,27 @@ ensure_dirs() {
     if [[ -d $dir ]]; then
       log "目录已存在，跳过: ${dir}/"
     else
-      mkdir -p -- "$dir"
+      mkdir -p -- "$dir" || die "创建目录失败: ${dir}"
       log "创建目录: ${dir}/"
     fi
   done
+}
+
+# 读取 .env 中某个键的值（不执行 .env，避免任意代码执行）
+env_get() {
+  local key="$1" line value=""
+  [[ -f $ENV_FILE ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    [[ $line == "${key}="* ]] && value="${line#*=}"
+  done <"$ENV_FILE"
+  # 去掉成对引号，与 deploy.sh / compose 的取值口径保持一致
+  if ((${#value} >= 2)); then
+    case "$value" in
+      \"*\" | \'*\') value="${value:1:${#value}-2}" ;;
+    esac
+  fi
+  printf '%s' "$value"
 }
 
 # 校验 .env 是否覆盖全部冻结变量（接口对齐、后续 C/D 都读它）
@@ -137,31 +168,74 @@ check_env_keys() {
       missing=1
     fi
   done
-  if (( missing != 0 )); then
-    die "${ENV_FILE} 与接口冻结变量清单不一致，请对照 ${ENV_TEMPLATE} 修正，或用 --force 重建"
+  if ((missing != 0)); then
+    die "${ENV_FILE} 与接口冻结变量清单不一致，请对照 ${ENV_TEMPLATE} 修正，或执行 ./${SCRIPT_NAME} --force 重建"
   fi
+  log "变量清单校验通过（${#REQUIRED_KEYS[@]} 个冻结变量齐全）"
 }
 
+# 校验取值：非法值会直接破坏 C 的端口映射或 D 的告警阈值，必须尽早失败
+check_env_values() {
+  local value
+
+  value="$(env_get WEB_PORT)"
+  [[ $value =~ ^[0-9]+$ ]] || die "WEB_PORT 取值非法: '${value}'（应为 1-65535 的整数）"
+  ((10#$value >= 1 && 10#$value <= 65535)) || die "WEB_PORT 越界: ${value}（应为 1-65535）"
+
+  value="$(env_get TOP_N)"
+  [[ $value =~ ^[0-9]+$ ]] || die "TOP_N 取值非法: '${value}'（应为 1-1000 的整数）"
+  ((10#$value >= 1 && 10#$value <= 1000)) || die "TOP_N 越界: ${value}（应为 1-1000）"
+
+  value="$(env_get DISK_THRESHOLD)"
+  [[ $value =~ ^[0-9]+$ ]] || die "DISK_THRESHOLD 取值非法: '${value}'（应为 1-100 的整数）"
+  ((10#$value >= 1 && 10#$value <= 100)) || die "DISK_THRESHOLD 越界: ${value}（应为 1-100 的百分比）"
+
+  value="$(env_get MEM_THRESHOLD)"
+  [[ $value =~ ^[0-9]+$ ]] || die "MEM_THRESHOLD 取值非法: '${value}'（应为 1-100 的整数）"
+  ((10#$value >= 1 && 10#$value <= 100)) || die "MEM_THRESHOLD 越界: ${value}（应为 1-100 的百分比）"
+
+  local key
+  for key in LOG_FILE SAMPLE_LOG OUT_DIR ALERT_LOG; do
+    value="$(env_get "$key")"
+    [[ -n $value ]] || die "${key} 不能为空（接口约定为相对仓库根的路径）"
+  done
+  log "变量取值校验通过（端口/TOP-N/阈值均为合法整数）"
+}
+
+# 由模板生成 .env：逐行处理，保留注释与顺序；仅替换密码占位符
 make_env() {
   [[ -f $ENV_TEMPLATE ]] || die "缺少模板 ${ENV_TEMPLATE}，无法生成 ${ENV_FILE}"
 
-  cp -- "$ENV_TEMPLATE" "$ENV_FILE"
+  local tmp="${ENV_FILE}.tmp.$$"
+  local old_umask line key value secrets=0
+  old_umask="$(umask)"
+  umask 077
+  rm -f -- "$tmp"
 
-  # 模板里若有空的 DB_PASSWORD= 占位，则填入随机密码（密码不入库）
-  if grep -qE '^DB_PASSWORD=$' -- "$ENV_FILE"; then
-    local secret tmp
-    secret="$(gen_password)"
-    tmp="${ENV_FILE}.tmp"
-    # 注意：此处不能写 awk -- "$ENV_FILE"，busybox/mawk 会把 -- 当成文件名
-    awk -v p="$secret" '/^DB_PASSWORD=$/ { print "DB_PASSWORD=" p; next } { print }' \
-      "$ENV_FILE" >"$tmp"
-    mv -f -- "$tmp" "$ENV_FILE"
-    log "已生成随机 DB_PASSWORD 写入 ${ENV_FILE}"
+  # 模板统一转为 LF，避免 Windows 编辑器带入 CRLF 影响 compose 读取
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    if [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      value="${BASH_REMATCH[2]}"
+      # 支持两种占位：显式 __RANDOM__，或 *_PASSWORD= 留空
+      if [[ $value == "__RANDOM__" ]] || [[ -z $value && $key == *PASSWORD* ]]; then
+        value="$(gen_password)"
+        secrets=$((secrets + 1))
+      fi
+      printf '%s=%s\n' "$key" "$value"
+    else
+      printf '%s\n' "$line"
+    fi
+  done <"$ENV_TEMPLATE" >"$tmp"
+
+  chmod 600 -- "$tmp" || die "设置 ${tmp} 权限失败"
+  mv -f -- "$tmp" "$ENV_FILE" || die "生成 ${ENV_FILE} 失败"
+  umask "$old_umask"
+  log "${ENV_FILE} 已生成（来源 ${ENV_TEMPLATE}，权限 600）"
+  if ((secrets > 0)); then
+    log "已写入 ${secrets} 项随机凭据（值不打印）"
   fi
-
-  chmod 600 -- "$ENV_FILE"
-  log "${ENV_FILE} 已生成（来源 ${ENV_TEMPLATE}）"
-  check_env_keys
 }
 
 # 保证脚本可执行：从 Windows/压缩包拷来时常丢执行位
@@ -169,9 +243,18 @@ chmod_scripts() {
   local script
   for script in init.sh deploy.sh analyze.sh check.sh; do
     if [[ -f $script ]]; then
-      chmod +x -- "$script"
+      chmod +x -- "$script" 2>/dev/null || warn "无法设置执行位: ${script}"
     fi
   done
+}
+
+print_summary() {
+  log "接口变量核对（与 C、D 共用）:"
+  log "  WEB_PORT=$(env_get WEB_PORT)  TOP_N=$(env_get TOP_N)  OUT_DIR=$(env_get OUT_DIR)"
+  log "  DISK_THRESHOLD=$(env_get DISK_THRESHOLD)  MEM_THRESHOLD=$(env_get MEM_THRESHOLD)"
+  log "  LOG_FILE=$(env_get LOG_FILE)"
+  log "  SAMPLE_LOG=$(env_get SAMPLE_LOG)"
+  log "  ALERT_LOG=$(env_get ALERT_LOG)"
 }
 
 parse_args() {
@@ -214,23 +297,26 @@ main() {
   log "开始初始化 logops（目录: ${SCRIPT_DIR}）"
   check_deps
   ensure_dirs
+  chmod_scripts
 
   if [[ -f $ENV_FILE ]]; then
-    if (( FORCE == 1 )); then
+    if ((FORCE == 1)); then
       local backup
       backup="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
-      cp -- "$ENV_FILE" "$backup"
+      cp -- "$ENV_FILE" "$backup" || die "备份旧 ${ENV_FILE} 失败"
       log "已备份旧 ${ENV_FILE} -> ${backup}"
       make_env
     else
-      log "${ENV_FILE} 已存在，跳过（保持原配置；如需重建请加 --force）"
-      check_env_keys
+      log "${ENV_FILE} 已存在，跳过（保持不变；如需重建请加 --force）"
     fi
   else
     make_env
   fi
 
-  chmod_scripts
+  # 无论新生成还是复用，都按冻结清单校验一遍
+  check_env_keys
+  check_env_values
+  print_summary
 
   # 样例日志由数据与巡检负责人交付，缺失只警告不阻塞
   if [[ ! -f $ACCESS_LOG ]]; then
@@ -239,8 +325,8 @@ main() {
 
   log "初始化完成"
   log "  日志目录: ${LOG_DIR}/   输出目录: ${OUT_DIR}/   配置目录: ${CONF_DIR}/"
-  log "  环境文件: ${ENV_FILE}（含凭据，按约定不入库，需被 .gitignore 忽略）"
-  log "  下一步:   ./deploy.sh --dry-run 预览部署流程，或 ./deploy.sh 正式部署"
+  log "  环境文件: ${ENV_FILE}（含凭据，按约定不入库）"
+  log "  下一步:   ./deploy.sh --dry-run 预览流程，或 ./deploy.sh 正式部署"
 }
 
 main "$@"
