@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
-# init.sh —— logops 初始化（M1，第 2 周完善版）
+# init.sh —— logops 初始化（M1，第 4 周定稿版）
 #
 #   1) 依赖检查：bash / docker（含 compose v2）/ awk / sed / grep
 #   2) 目录创建：data/logs  out  conf（幂等，已存在不报错）
 #   3) 配置生成：.env.example -> .env，自动填充随机密码占位符
 #   4) 配置校验：8 个冻结变量齐全、取值合法（与 C/D 的读取口径一致）
 #   5) 幂等保护：已存在的 .env 不覆盖；仅 --force 重建且先备份
+#
+# 第 1-4 周 A 岗交付：依赖检查、目录创建、完整 .env、参数与退出码、
+# 幂等、路径/数值校验、注释与提示打磨。
 #
 # 接口依据《表1 接口冻结值》：路径、变量名、退出码不得擅自变更。
 # 退出码：0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
@@ -174,6 +177,17 @@ check_env_keys() {
   log "变量清单校验通过（${#REQUIRED_KEYS[@]} 个冻结变量齐全）"
 }
 
+# 接口里的路径一律相对仓库根：绝对路径会导致容器挂载/报告落到意外位置。
+check_relative_path() {
+  local key="$1" value="$2"
+  if [[ $value == /* ]]; then
+    die "${key} 必须是相对仓库根的路径，当前值: ${value}"
+  fi
+  case "/${value}/" in
+    */../*) die "${key} 不能包含 '..'，当前值: ${value}" ;;
+  esac
+}
+
 # 校验取值：非法值会直接破坏 C 的端口映射或 D 的告警阈值，必须尽早失败
 check_env_values() {
   local value
@@ -198,8 +212,9 @@ check_env_values() {
   for key in LOG_FILE SAMPLE_LOG OUT_DIR ALERT_LOG; do
     value="$(env_get "$key")"
     [[ -n $value ]] || die "${key} 不能为空（接口约定为相对仓库根的路径）"
+    check_relative_path "$key" "$value"
   done
-  log "变量取值校验通过（端口/TOP-N/阈值均为合法整数）"
+  log "变量取值校验通过（端口/TOP-N/阈值合法，路径均为仓库内相对路径）"
 }
 
 # 由模板生成 .env：逐行处理，保留注释与顺序；仅替换密码占位符

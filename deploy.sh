@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # =============================================================================
-# deploy.sh —— 一键部署流水线（M5，第 2 周完善版）
+# deploy.sh —— 一键部署流水线（M5，第 4 周定稿版）
 #
 #   正常流程：载入配置 -> 前置检查 -> build -> up -d -> 等待 healthy
 #             -> 调用 analyze.sh -> 校验报告 -> 打印访问地址
 #   停止流程：./deploy.sh --down  停止并移除容器/网络（保留 out/、data/logs/）
 #
-# 第 2 周交付点（对照任务进度表）：
+# 交付点（对照任务进度表第 1-4 周）：
 #   * compose 启停：up -d 起服务，--down 停服务
 #   * 退出码捕获：每个外部命令的返回码都被记录并在失败阶段报出
 #   * 调用 analyze：参数严格按接口约定 --log / --top / --out
-#   * 失败保护：up/healthy 失败自动 down 回滚；build/analyze 失败明确报错
+#   * 失败保护：build/up/healthy/analyze 任一步失败都明确报错；
+#     容器启动后的失败默认 down 回滚（--keep-on-error 可保留现场）
+#   * 异常捕获：ERR 陷阱兜底、INT/TERM 信号也先回滚再退出
 #
 # 接口遵循《表1 接口冻结值》：
 #   service=web、image=logops-web:1.0、network=logops-net、
 #   容器内 8080、宿主 ${WEB_PORT}:8080、healthcheck 127.0.0.1:8080。
 # 退出码：0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
 # =============================================================================
-set -euo pipefail
+set -Eeuo pipefail
 
 SCRIPT_NAME="${0##*/}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,6 +46,7 @@ DRY_RUN=0
 MODE="up" # up | down
 DO_BUILD=1
 DO_ANALYZE=1
+KEEP_ON_ERROR=0 # 默认失败即回滚；置 1 时保留容器现场便于排查
 STACK_TOUCHED=0 # 只要执行过 up（哪怕失败）就置 1，供回滚判断
 FAILED=0
 CURRENT_STAGE="准备"
@@ -61,6 +64,7 @@ usage() {
   --down, --stop    停止并移除容器与网络（保留 out/、data/logs/ 和数据卷）
   --no-build        跳过镜像构建，直接 up -d（C 已构建过镜像时用）
   --skip-analyze    只起服务、不调用 analyze.sh（与 C 联调时用）
+  --keep-on-error   失败后保留容器现场便于排查（默认失败即回滚）
   --timeout SEC     健康检查等待秒数（默认 ${HEALTH_TIMEOUT}）
 
 接口约定:
@@ -72,8 +76,9 @@ usage() {
 失败处理:
   * build 失败：直接终止并报出返回码，不产生容器
   * up / 等待 healthy 失败：自动 down 回滚，保留 out/ 与 data/logs/
-  * analyze 失败：服务保持运行便于排查，脚本以 1 退出，提示 --down 手工停止
-  * 超时/失败会输出容器最近 50 行日志，便于定位（analyze 失败除外）
+  * analyze 失败或未按接口产出报告：默认同样回滚；加 --keep-on-error 可保留服务
+  * Ctrl-C / TERM：先回滚再退出，不留下半启动的容器
+  * 容器启动后的失败会输出最近 50 行日志，便于定位
 
 退出码: 0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
 EOF
@@ -169,6 +174,26 @@ validate_env() {
   ((10#$MEM_THRESHOLD >= 1 && 10#$MEM_THRESHOLD <= 100)) || die "MEM_THRESHOLD 越界: ${MEM_THRESHOLD}"
 }
 
+# 宿主端口占用检查：提前失败，比让 compose 在 build 之后报错更省时间。
+# 若本项目的 web 已经在运行，则允许重复部署（幂等要求），不误报占用。
+check_host_port() {
+  ((DRY_RUN == 0)) || return 0
+
+  local running listeners
+  running="$("${COMPOSE_CMD[@]}" ps --status running -q "$SERVICE_NAME" 2>/dev/null || true)"
+  if [[ -n $running ]]; then
+    return 0
+  fi
+  if ! command -v ss >/dev/null 2>&1; then
+    warn "未安装 ss（iproute2），跳过宿主端口占用预检；端口冲突将由 compose 报错"
+    return 0
+  fi
+  listeners="$(ss -H -ltn "sport = :${WEB_PORT}" 2>/dev/null || true)"
+  if [[ -n $listeners ]]; then
+    die "宿主端口 ${WEB_PORT} 已被占用，请修改 .env 的 WEB_PORT，或先停止占用该端口的进程"
+  fi
+}
+
 # 文件缺失：dry-run 只警告（此时不碰 docker），真实部署直接失败
 require_file() {
   local path="$1" hint="${2:-}"
@@ -210,11 +235,16 @@ fail_stage() {
     warn "收集 ${SERVICE_NAME} 最近日志，便于定位："
     "${COMPOSE_CMD[@]}" logs --tail=50 "$SERVICE_NAME" 2>&1 || true
   fi
-  rollback
+  if ((KEEP_ON_ERROR == 1)); then
+    warn "按 --keep-on-error 保留容器现场；排查后执行 ./${SCRIPT_NAME} --down 停止"
+  else
+    rollback
+  fi
   exit 1
 }
 
 # 事件驱动的兜底：未被 run 捕获的异常命令也要回滚，避免留下半启动的栈
+# 配合 set -E，函数内部未捕获的失败也会进入这里。
 on_error() {
   local rc=$?
   if ((FAILED == 1)); then
@@ -223,8 +253,22 @@ on_error() {
   FAILED=1
   printf '[%s] 错误: 阶段「%s」异常退出（rc=%s）\n' \
     "$(ts)" "$CURRENT_STAGE" "$rc" >&2
-  rollback
+  if ((KEEP_ON_ERROR == 1)); then
+    warn "按 --keep-on-error 保留容器现场；排查后执行 ./${SCRIPT_NAME} --down 停止"
+  else
+    rollback
+  fi
   exit 1
+}
+
+# Ctrl-C / kill：先回滚，避免留下半启动的容器；退出码按 shell 惯例 130/143
+on_signal() {
+  local sig="$1" rc="$2"
+  trap - INT TERM
+  FAILED=1
+  printf '\n[%s] 收到 %s，终止部署并回滚\n' "$(ts)" "$sig" >&2
+  rollback
+  exit "$rc"
 }
 
 # 回滚只做 down，不带 -v：数据卷、out/、data/logs/ 一律保留
@@ -232,7 +276,7 @@ rollback() {
   if ((STACK_TOUCHED == 0 || DRY_RUN == 1)); then
     return 0
   fi
-  warn "回滚：停止本次启动的容器与网络（保留 ${OUT_DIR}/、data/logs/ 和数据卷）"
+  warn "回滚：停止本次启动的容器与网络（保留 ${OUT_DIR:-out}/、data/logs/ 和数据卷）"
   if "${COMPOSE_CMD[@]}" down --remove-orphans; then
     warn "回滚完成"
   else
@@ -273,6 +317,7 @@ stage_preflight() {
   fi
 
   if [[ $MODE == "up" ]]; then
+    check_host_port
     if ((DO_ANALYZE == 1)); then
       require_file "$ANALYZE_SCRIPT" "（由脚本开发 B 交付）"
       if [[ ! -f $LOG_FILE ]]; then
@@ -343,8 +388,10 @@ stage_wait_healthy() {
     cid="$("${COMPOSE_CMD[@]}" ps -a -q "$SERVICE_NAME" 2>/dev/null || true)"
     cid="${cid%%$'\n'*}"
     if [[ -n $cid ]]; then
+      # 区分三种情况：有 healthcheck 但还在 starting、没有配置 healthcheck（none）、
+      # 以及容器已 exited。不能把“刚启动、Health 对象还没建好”误判成没有 healthcheck。
       status="$(docker inspect \
-        --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+        --format '{{if .State.Health}}{{.State.Health.Status}}{{else if .Config.Healthcheck}}starting{{else}}none{{end}}' \
         "$cid" 2>/dev/null || true)"
       status="${status%$'\r'}"
       case "$status" in
@@ -356,10 +403,15 @@ stage_wait_healthy() {
           warn "容器进入异常状态: ${status}"
           break
           ;;
-        running)
-          # compose.yml 未配 healthcheck 时只能退化为 running 检查，明确提示
-          warn "容器未配置 healthcheck（接口要求配置），本次仅确认状态为 running"
-          return 0
+        none)
+          warn "容器没有 healthcheck（接口要求配置），无法确认服务可用"
+          fail_stage 1
+          ;;
+        starting | running | created | restarting)
+          # 继续轮询；超时仍失败
+          ;;
+        *)
+          # 未知状态也继续观察，最终由超时兜底
           ;;
       esac
       if [[ $status != "$last" ]]; then
@@ -404,7 +456,11 @@ stage_analyze() {
   if ((rc != 0)); then
     FAILED=1
     printf '[%s] 错误: 阶段「生成报告」失败：analyze.sh 退出码 %s\n' "$(ts)" "$rc" >&2
-    printf '[%s] 服务保持运行便于排查；如需停止: ./%s --down\n' "$(ts)" "$SCRIPT_NAME" >&2
+    if ((KEEP_ON_ERROR == 1)); then
+      warn "按 --keep-on-error 保留服务；排查后执行 ./${SCRIPT_NAME} --down 停止"
+    else
+      rollback
+    fi
     exit 1
   fi
 
@@ -423,7 +479,12 @@ stage_analyze() {
   if ((miss != 0)); then
     FAILED=1
     printf '[%s] 错误: analyze.sh 返回 0，但未按接口生成 report.md/summary.csv\n' "$(ts)" >&2
-    printf '[%s] 服务保持运行；报告问题请找脚本开发 B\n' "$(ts)" >&2
+    printf '[%s] 报告问题请找脚本开发 B；本次部署按失败处理\n' "$(ts)" >&2
+    if ((KEEP_ON_ERROR == 1)); then
+      warn "按 --keep-on-error 保留服务；排查后执行 ./${SCRIPT_NAME} --down 停止"
+    else
+      rollback
+    fi
     exit 1
   fi
   log "报告已生成: ${report}  ${csv}"
@@ -471,6 +532,7 @@ parse_args() {
       --down | --stop) MODE="down" ;;
       --no-build) DO_BUILD=0 ;;
       --skip-analyze) DO_ANALYZE=0 ;;
+      --keep-on-error) KEEP_ON_ERROR=1 ;;
       --timeout)
         (($# >= 2)) || {
           err "--timeout 需要一个正整数参数（秒）"
@@ -513,6 +575,8 @@ main() {
     die "无法进入脚本目录: ${SCRIPT_DIR}"
   fi
   trap on_error ERR
+  trap 'on_signal INT 130' INT
+  trap 'on_signal TERM 143' TERM
 
   if ((DRY_RUN == 1)); then
     log "部署开始（仓库: ${SCRIPT_DIR}，dry-run 模式）"
