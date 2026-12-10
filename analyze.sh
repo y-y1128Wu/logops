@@ -1,128 +1,161 @@
 #!/usr/bin/env bash
+# =============================================================================
+# analyze.sh —— 访问日志分析（课程设计 M2，负责人：脚本开发 B）
+# 严格遵循《接口冻结值（表1）》与 4.4 技术约束
+# =============================================================================
+
 set -euo pipefail
-cd "$(dirname "$0")"
+IFS=$'\n\t'
 
-# 1. 读取环境变量
-# 如果 .env 存在则加载，默认值也跟契约保持一致
-if [[ -f .env ]]; then
-    source .env
-fi
-LOG_FILE="${LOG_FILE:-data/logs/access.log}"
-TOP_N="${TOP_N:-10}"
-OUT_DIR="${OUT_DIR:-out}"
+VERSION="1.1.0"
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 
-# 2. 打印帮助
+# 默认参数
+LOG="${LOG_FILE:-}"
+TOP="${TOP_N:-10}"
+OUT="${OUT_DIR:-$SCRIPT_DIR/out}"
+
+# ------------------------------- 日志与报错 ---------------------------------
+log()  { printf '[%s] %s\n'      "$(date +%T)" "$*"; }
+warn() { printf '[%s] 警告: %s\n' "$(date +%T)" "$*" >&2; }
+die()  { printf '[%s] 错误: %s\n' "$(date +%T)" "$*" >&2; exit 1; }
+
 usage() {
-    echo "用法: $0 [--log <日志文件>] [--top <数字>] [--out <输出目录>]"
-    echo "兼容: $0 [-log <日志文件>]"
-    exit 2  # 契约要求：参数错误 exit 2
+  cat <<'USAGE'
+用法: analyze.sh [选项]
+
+选项:
+  -log, --log PATH   待分析的日志文件（必填，支持 .gz）
+  --top N            榜单条数，正整数（默认 10）
+  --out DIR          报告输出目录（默认 <脚本目录>/out）
+  -h, --help         显示本帮助并退出
+USAGE
 }
 
-# 3. 参数解析（契约要求兼容 -log, --log, --top, --out）
+die_usage() {
+  printf '[%s] 参数错误: %s\n\n' "$(date +%T)" "$*" >&2
+  usage >&2
+  exit 2
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "缺少依赖命令: $1"; }
+
+# ------------------------------- 参数解析 -----------------------------------
 while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --log|-log) LOG_FILE="$2"; shift 2 ;;
-        --top) TOP_N="$2"; shift 2 ;;
-        --out) OUT_DIR="$2"; shift 2 ;;
-        --help|-h) usage ;;
-        *) echo "错误: 未知参数 $1" >&2; usage ;;
-    esac
+  case "$1" in
+    # 兼容规范要求的 -log 和 --log
+    -log|--log)  [[ $# -ge 2 ]] || die_usage "--log 需要一个文件路径"; LOG="$2"; shift 2 ;;
+    --top)       [[ $# -ge 2 ]] || die_usage "--top 需要一个数字";     TOP="$2"; shift 2 ;;
+    --out)       [[ $# -ge 2 ]] || die_usage "--out 需要一个目录";     OUT="$2"; shift 2 ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           die_usage "未知参数: $1（用 --help 查看用法）" ;;
+  esac
 done
 
-# 4. 检查文件（契约要求：运行失败 exit 1）
-if [[ ! -f "$LOG_FILE" ]]; then
-    echo "错误: 找不到日志文件 $LOG_FILE" >&2
-    exit 1
-fi
+# ------------------------------- 前置校验 -----------------------------------
+[[ -n "$LOG" ]] || die_usage "缺少必填参数 --log（用 --help 查看用法）"
+[[ "$TOP" =~ ^[1-9][0-9]*$ ]] || die_usage "--top 必须是正整数，收到: $TOP"
+[[ -e "$LOG" ]] || die "日志文件不存在: $LOG"
+[[ -f "$LOG" ]] || die "不是普通文件: $LOG"
+[[ -r "$LOG" ]] || die "日志文件不可读: $LOG"
+[[ -s "$LOG" ]] || warn "日志文件是空文件: $LOG"
 
-mkdir -p "$OUT_DIR"
+for c in awk sort uniq wc zcat tr date; do need "$c"; done
 
-# ==========================================
-# 5. 核心指标计算（按契约的“指标口径”）
-# ==========================================
+mkdir -p -- "$OUT" || die "无法创建输出目录: $OUT"
+[[ -w "$OUT" ]] || die "输出目录不可写: $OUT"
 
-# 指标1：总请求（非空行数）
-total=$(grep -cve '^[[:space:]]*$' "$LOG_FILE" || true)
+# 统一读取入口
+log_lines() { zcat -f -- "$LOG" | tr -d '\r'; }
 
-# 指标2：独立 IP（$1 去重）
-ips=$(awk '{print $1}' "$LOG_FILE" | sort -u | wc -l)
+REPORT="$OUT/report.md"
+CSV="$OUT/summary.csv"
 
-# 指标3：5xx 错误数（$9 以 5 开头）
-err5xx=$(awk '$9 ~ /^5/' "$LOG_FILE" | wc -l)
+# ------------------------------- 指标计算（严格对齐表1） --------------------------
+# 1) 总请求数：非空行数
+total=$(log_lines | awk 'NF' | wc -l | tr -d ' ')
 
-# 指标4：TOP N 页面（$7 原样）
-# 先把结果存到临时变量里，方便后面写进 Markdown 表格
-top_pages=$(awk '{print $7}' "$LOG_FILE" | sort | uniq -c | sort -rn | head -n "$TOP_N" || true)
+# 2) 独立 IP 数：$1 去重
+ips=$(log_lines | awk 'NF { print $1 }' | sort -u | wc -l | tr -d ' ')
 
-# 指标5：状态码分布
-status_dist=$(awk '{print $9}' "$LOG_FILE" | sort | uniq -c | sort -rn || true)
+# 3) TOP N URL：$7 原样
+top_rows=$(log_lines \
+  | awk 'NF >= 7 && $7 != "-" { c[$7]++ } END { for (u in c) printf "%d\t%s\n", c[u], u }' \
+  | sort -k1,1nr -k2,2)
 
-# 指标6：按小时请求趋势（按冒号切 $4 取第二段）
-hour_trend=$(awk -F: '{print $2}' "$LOG_FILE" | sort | uniq -c || true)
+# 4) 状态码分布：$9 统计
+status_rows=$(log_lines \
+  | awk 'NF >= 9 && $9 ~ /^[0-9][0-9][0-9]$/ { c[$9]++ } END { for (s in c) printf "%s %d\n", s, c[s] }' \
+  | sort -k2,2nr -k1,1n)
 
-# ==========================================
-# 6. 生成 summary.csv（契约要求：表头 section,item,value）
-# ==========================================
-cat << EOF > "$OUT_DIR/summary.csv"
-section,item,value
-总览,总请求数,$total
-总览,独立IP数,$ips
-总览,5xx错误数,$err5xx
-EOF
+# 5) 5xx 错误：$9 以 5 开头
+n5xx=$(log_lines | awk 'NF >= 9 && $9 ~ /^5/' | wc -l | tr -d ' ')
 
-# ==========================================
-# 7. 生成 report.md（契约要求：六节固定顺序）
-# ==========================================
-cat << EOF > "$OUT_DIR/report.md"
-# 日志分析报告
+# 6) 按小时趋势：按冒号切 $4 取第二段
+hourly_rows=$(log_lines \
+  | awk 'NF >= 4 && $4 ~ /^\[/ {
+           n = split($4, t, ":")
+           if (n >= 2 && t[2] ~ /^[0-9][0-9]$/) c[t[2]]++
+         }
+         END { for (i = 0; i < 24; i++) { k = sprintf("%02d", i); if (c[k] > 0) printf "%s,%d\n", k, c[k] } }')
 
-## 1. 总览
-- **总请求数**: $total
-- **独立 IP 数**: $ips
+# ------------------------------- 生成 summary.csv (严格按契约) --------------------
+{
+  # 写入 UTF-8 BOM 防 Excel 乱码
+  printf '\xef\xbb\xbf'
+  # 表头严格要求为：section,item,value
+  printf 'section,item,value\n'
+  printf '总览,总请求数,%d\n' "$total"
+  printf '总览,独立IP数,%s\n' "$ips"
+  printf '总览,5xx错误数,%s\n' "$n5xx"
+  
+  # 把 TOP N 也塞进 csv，方便看板读取
+  printf '%s\n' "$top_rows" | awk -v n="$TOP" 'NR <= n && NF {
+      i = index($0, "\t")
+      if (i == 0) next
+      printf "TOP页面,\"%s\",%s\n", substr($0, i + 1), substr($0, 1, i - 1)
+    }'
+} > "$CSV"
 
-## 2. TOP $TOP_N 页面
-| 访问次数 | 页面路径 |
-|----------|----------|
-EOF
+# ------------------------------- 生成 report.md (六节固定顺序) --------------------
+{
+  printf '# 日志分析报告\n\n'
+  
+  printf '## 1. 总览\n'
+  printf '| 指标 | 数值 |\n| --- | --- |\n'
+  printf '| 总请求数 | %d |\n' "$total"
+  printf '| 独立 IP 数 | %s |\n' "$ips"
+  printf '\n'
 
-# 循环把 TOP 页面追加到 md 里
-while read -r count page; do
-    echo "| $count | $page |" >> "$OUT_DIR/report.md"
-done <<< "$top_pages"
+  printf '## 2. TOP %s 页面\n' "$TOP"
+  printf '| 排名 | URL | 请求数 |\n| --- | --- | --- |\n'
+  printf '%s\n' "$top_rows" | awk -v n="$TOP" 'NR <= n && NF {
+      i = index($0, "\t")
+      if (i == 0) next
+      printf "| %d | `%s` | %d |\n", NR, substr($0, i + 1), substr($0, 1, i - 1)
+    }'
+  if [[ -z "$top_rows" ]]; then printf '| - | （无数据） | 0 |\n'; fi
+  printf '\n'
 
-cat << EOF >> "$OUT_DIR/report.md"
+  printf '## 3. 状态码分布\n'
+  printf '| 状态码 | 次数 |\n| --- | --- |\n'
+  printf '%s\n' "$status_rows" | awk 'NF == 2 { printf "| %s | %d |\n", $1, $2 }'
+  if [[ -z "$status_rows" ]]; then printf '| - | 0 |\n'; fi
+  printf '\n'
 
-## 3. 状态码分布
-| 状态码 | 次数 |
-|--------|------|
-EOF
+  printf '## 4. 5xx 错误明细\n'
+  printf '共发现 **%s** 条 5xx 错误。\n\n' "$n5xx"
+  printf '\n'
 
-# 循环把状态码追加到 md 里
-while read -r count code; do
-    echo "| $code | $count |" >> "$OUT_DIR/report.md"
-done <<< "$status_dist"
+  printf '## 5. 按小时访问趋势\n'
+  printf '| 小时 | 请求数 |\n| --- | --- |\n'
+  printf '%s\n' "$hourly_rows" | awk -F, '{ printf "| %s 点 | %d |\n", $1, $2 }'
+  if [[ -z "$hourly_rows" ]]; then printf '| - | 0 |\n'; fi
+  printf '\n'
 
-cat << EOF >> "$OUT_DIR/report.md"
+  printf '## 6. 生成时间\n'
+  printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+} > "$REPORT"
 
-## 4. 5xx 错误明细
-共发现 $err5xx 条 5xx 错误。
-
-## 5. 按小时访问趋势
-| 小时 | 请求数 |
-|------|--------|
-EOF
-
-# 循环把时间趋势追加到 md 里
-while read -r count hour; do
-    # 把小时补零变成两位数，比如 10, 11
-    printf "| %02d 点 | %s |\n" "$hour" "$count" >> "$OUT_DIR/report.md"
-done <<< "$hour_trend"
-
-# 第六节：生成时间
-cat << EOF >> "$OUT_DIR/report.md"
-
-## 6. 生成时间
-$(date '+%Y-%m-%d %H:%M:%S')
-EOF
-
-echo "分析完成！报告已生成至 $OUT_DIR/"
+log "✅ 分析完成！"
+printf '  报告: %s\n  汇总: %s\n' "$REPORT" "$CSV"
