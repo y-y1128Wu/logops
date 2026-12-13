@@ -7,9 +7,10 @@
 #   3) 配置生成：.env.example -> .env，自动填充随机密码占位符
 #   4) 配置校验：8 个冻结变量齐全、取值合法（与 C/D 的读取口径一致）
 #   5) 幂等保护：已存在的 .env 不覆盖；仅 --force 重建且先备份
+#   6) 日志兜底：LOG_FILE 缺失且 conf/gen_logs.sh 存在时，自动生成并复制
 #
 # 第 1-4 周 A 岗交付：依赖检查、目录创建、完整 .env、参数与退出码、
-# 幂等、路径/数值校验、注释与提示打磨。
+# 幂等、路径/数值校验、日志自动生成、注释与提示打磨。
 #
 # 接口依据《表1 接口冻结值》：路径、变量名、退出码不得擅自变更。
 # 退出码：0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
@@ -57,7 +58,9 @@ usage() {
 说明:
   * 首次生成 ${ENV_FILE} 时，值为 __RANDOM__ 或形如 *_PASSWORD= 的占位符
     会自动填入 32 位十六进制随机串；随机值不会打印到终端。
-  * 缺少 ${ACCESS_LOG} 只警告、不阻塞（由 D 负责放入模拟日志）。
+  * ${LOG_DIR}/access.log 缺失时，若存在 ${CONF_DIR}/gen_logs.sh，
+    会先自动生成 ${LOG_DIR}/sample_access.log，再复制为 access.log；
+    这样干净 clone 在 init 之后可以直接跑 analyze.sh / deploy.sh。
   * 从 Windows 拷贝来的脚本可能丢失执行位，本脚本会补 chmod +x。
 
 退出码: 0 成功 | 1 依赖缺失或运行失败 | 2 参数错误
@@ -272,6 +275,41 @@ print_summary() {
   log "  ALERT_LOG=$(env_get ALERT_LOG)"
 }
 
+# 干净 clone 里 data/logs/*.log 会被 .gitignore 忽略，直接跑 analyze/deploy 会缺日志。
+# 约定：conf/gen_logs.sh 生成 sample_access.log，本函数负责复制成接口要求的 LOG_FILE。
+# 已存在 LOG_FILE 时绝不覆盖，保证重复执行幂等。
+ensure_access_log() {
+  local log_file sample_log generator
+  log_file="$(env_get LOG_FILE)"
+  sample_log="$(env_get SAMPLE_LOG)"
+  generator="${CONF_DIR}/gen_logs.sh"
+
+  if [[ -f $log_file ]]; then
+    log "访问日志已存在，跳过生成: ${log_file}"
+    return 0
+  fi
+
+  if [[ -f $generator ]]; then
+    if [[ ! -f $sample_log ]]; then
+      log "未找到 ${log_file}，调用 ${generator} 生成模拟日志（10 万行，可能需要几分钟）"
+      if [[ -x $generator ]]; then
+        "$generator" || die "执行 ${generator} 失败"
+      else
+        bash "$generator" || die "执行 ${generator} 失败（已尝试 bash 调用）"
+      fi
+    else
+      log "未找到 ${log_file}，复用已有 ${sample_log}"
+    fi
+  elif [[ ! -f $sample_log ]]; then
+    return 1
+  fi
+
+  [[ -f $sample_log ]] || die "${generator} 执行后仍未找到 ${sample_log}"
+  mkdir -p -- "$(dirname -- "$log_file")" || die "创建日志目录失败: $(dirname -- "$log_file")"
+  cp -- "$sample_log" "$log_file" || die "复制 ${sample_log} -> ${log_file} 失败"
+  log "已生成访问日志: ${log_file}（来源 ${sample_log}）"
+}
+
 parse_args() {
   while (($# > 0)); do
     case "$1" in
@@ -333,9 +371,10 @@ main() {
   check_env_values
   print_summary
 
-  # 样例日志由数据与巡检负责人交付，缺失只警告不阻塞
-  if [[ ! -f $ACCESS_LOG ]]; then
-    warn "未找到 ${ACCESS_LOG}（由数据与巡检负责人交付；analyze.sh 调试可先用 ${LOG_DIR}/sample_access.log）"
+  # 日志兜底：优先自动生成；没有生成器也没有样例时才警告，不阻塞初始化
+  if ! ensure_access_log; then
+    warn "未找到 ${ACCESS_LOG}，且 ${CONF_DIR}/gen_logs.sh / ${LOG_DIR}/sample_access.log 都不存在"
+    warn "请让数据与巡检负责人 D 提供日志；当前 analyze.sh / deploy.sh 还无法运行"
   fi
 
   log "初始化完成"
