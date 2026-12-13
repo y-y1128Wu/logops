@@ -56,6 +56,9 @@ if command -v docker >/dev/null 2>&1; then
     alert "web 容器未运行"
     rc=1
   fi
+else
+  alert "未找到 Docker 命令，请检查 Docker 是否安装"
+  rc=1
 fi
 
 # 7. 检查端口
