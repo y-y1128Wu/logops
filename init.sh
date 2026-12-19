@@ -284,7 +284,7 @@ ensure_access_log() {
   sample_log="$(env_get SAMPLE_LOG)"
   generator="${CONF_DIR}/gen_logs.sh"
 
-  if [[ -f $log_file ]]; then
+  if [[ -s $log_file ]]; then
     log "访问日志已存在，跳过生成: ${log_file}"
     return 0
   fi
