@@ -1,0 +1,10 @@
+# 使用前将 /home/zhusiqi/logops 替换为实际项目绝对路径
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# 每5分钟执行系统巡检
+*/5 * * * * /bin/bash /home/zhusiqi/logops/check.sh >> /home/zhusiqi/logops/out/check.log 2>&1
+
+# 每天凌晨1点生成分析报告
+0 1 * * * /bin/bash /home/zhusiqi/logops/analyze.sh --log /home/zhusiqi/logops/data/logs/access.log --top 10 --out /home/zhusiqi/logops/out >> /home/zhusiqi/logops/out/analyze.log 2>&1
