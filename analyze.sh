@@ -7,7 +7,6 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.1.0"
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 
 # 默认参数

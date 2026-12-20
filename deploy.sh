@@ -12,6 +12,8 @@
 #   * 调用 analyze：参数严格按接口约定 --log / --top / --out
 #   * 失败保护：build/up/healthy/analyze 任一步失败都明确报错；
 #     容器启动后的失败默认 down 回滚（--keep-on-error 可保留现场）
+#   * 日志兜底：LOG_FILE 缺失时用 conf/gen_logs.sh 生成并复制，干净 clone 可跑
+#   * 日志权限：up 前自动修复 bind mount 的日志目录/文件权限，兼容非 root nginx
 #   * 异常捕获：ERR 陷阱兜底、INT/TERM 信号也先回滚再退出
 #
 # 接口遵循《表1 接口冻结值》：
@@ -33,6 +35,7 @@ readonly IMAGE_NAME="logops-web:1.0"
 readonly NETWORK_NAME="logops-net"
 readonly CONTAINER_PORT=8080
 readonly ANALYZE_SCRIPT="./analyze.sh"
+readonly LOG_GENERATOR="conf/gen_logs.sh"
 readonly REQUIRED_KEYS=(WEB_PORT LOG_FILE SAMPLE_LOG OUT_DIR TOP_N \
   DISK_THRESHOLD MEM_THRESHOLD ALERT_LOG)
 # compose 命令前缀：--env-file 保证 compose 与脚本读同一份 .env
@@ -74,6 +77,9 @@ usage() {
   * 报告文件：\$OUT_DIR/report.md、\$OUT_DIR/summary.csv
 
 失败处理:
+  * 缺日志：LOG_FILE 不存在时，先调用 conf/gen_logs.sh 生成 sample_access.log，
+    再复制为 LOG_FILE；两者都没有才失败
+  * 日志权限：up 前自动给日志目录/文件补 a+rwX，避免非 root nginx 写 bind mount 被拒
   * build 失败：直接终止并报出返回码，不产生容器
   * up / 等待 healthy 失败：自动 down 回滚，保留 out/ 与 data/logs/
   * analyze 失败或未按接口产出报告：默认同样回滚；加 --keep-on-error 可保留服务
@@ -207,6 +213,50 @@ require_file() {
   die "缺少 ${path}${hint}"
 }
 
+# 干净 clone 的 data/logs/*.log 被 .gitignore 忽略，deploy 直接跑会缺文件。
+# 与 init.sh 保持同一约定：有 LOG_GENERATOR 就生成样例，再复制成 LOG_FILE；
+# LOG_FILE 已存在时绝不覆盖（幂等）。
+ensure_log_file() {
+  [[ -f $LOG_FILE ]] && return 0
+
+  if [[ -f $LOG_GENERATOR ]]; then
+    if [[ ! -f $SAMPLE_LOG ]]; then
+      log "未找到 ${LOG_FILE}，调用 ${LOG_GENERATOR} 生成模拟日志（10 万行，可能需要几分钟）"
+      if [[ -x $LOG_GENERATOR ]]; then
+        "$LOG_GENERATOR" || return 1
+      else
+        bash "$LOG_GENERATOR" || return 1
+      fi
+    else
+      log "未找到 ${LOG_FILE}，复用已有 ${SAMPLE_LOG}"
+    fi
+  elif [[ ! -f $SAMPLE_LOG ]]; then
+    return 1
+  fi
+
+  [[ -f $SAMPLE_LOG ]] || return 1
+  mkdir -p -- "$(dirname -- "$LOG_FILE")" || return 1
+  cp -- "$SAMPLE_LOG" "$LOG_FILE" || return 1
+  log "已生成日志: ${LOG_FILE}（来源 ${SAMPLE_LOG}）"
+}
+
+# 宿主日志目录/文件默认由当前用户创建（常见 644），而 nginx 容器以非 root 用户运行，
+# 直接 bind mount 会写不进去。这里只做最小修复：目录可读写进入，日志文件可读写。
+# 生产环境更推荐按容器 UID chown；课程演示环境用 a+rwX 保证干净 clone 可一键跑通。
+prepare_log_permissions() {
+  ((DRY_RUN == 0)) || return 0
+
+  local log_dir
+  log_dir="$(dirname -- "$LOG_FILE")"
+  [[ -d $log_dir ]] || return 0
+
+  chmod a+rwx -- "$log_dir" 2>/dev/null || warn "无法设置日志目录权限: ${log_dir}"
+  if [[ -f $LOG_FILE ]]; then
+    chmod a+rw -- "$LOG_FILE" 2>/dev/null || warn "无法设置日志文件权限: ${LOG_FILE}"
+  fi
+  find "$log_dir" -maxdepth 1 -type f -name '*.log' -exec chmod a+rw -- {} + 2>/dev/null || true
+}
+
 # 统一执行入口：记录返回码；非 0 进入失败处理（含回滚）
 run() {
   if ((DRY_RUN == 1)); then
@@ -322,12 +372,14 @@ stage_preflight() {
       require_file "$ANALYZE_SCRIPT" "（由脚本开发 B 交付）"
       if [[ ! -f $LOG_FILE ]]; then
         if ((DRY_RUN == 1)); then
-          warn "缺少日志 ${LOG_FILE}（dry-run 继续；正式部署会失败）"
-        else
-          die "缺少日志 ${LOG_FILE}（由 D 交付；调试可先把 ${SAMPLE_LOG} 复制为 ${LOG_FILE}）"
+          warn "缺少日志 ${LOG_FILE}（dry-run 继续；正式部署会尝试自动生成）"
+        elif ! ensure_log_file; then
+          die "缺少日志 ${LOG_FILE}，且自动生成失败（需要 ${LOG_GENERATOR} 或 ${SAMPLE_LOG}）"
         fi
       fi
     fi
+
+    prepare_log_permissions
 
     if [[ ! -d $OUT_DIR ]]; then
       if ((DRY_RUN == 1)); then
@@ -499,7 +551,8 @@ stage_report() {
 
   log "部署完成，服务已就绪"
   log "  访问地址: ${base}/"
-  log "  报告页面: ${base}/report/report.md（静态映射以 conf/nginx.conf 为准）"
+  log "  报告页面: ${base}/report.md（conf/nginx.conf 将 out/ 映射到站点根目录）"
+  log "  汇总文件: ${base}/summary.csv"
   log "  报告文件: ${OUT_DIR}/report.md  ${OUT_DIR}/summary.csv"
   log "  健康检查: 容器内 http://127.0.0.1:${CONTAINER_PORT}/"
   if ((DO_ANALYZE == 0)); then
