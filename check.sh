@@ -1,79 +1,109 @@
 #!/usr/bin/env bash
-# check.sh - 系统巡检脚本
 set -euo pipefail
-cd "$(dirname "$0")"
 
-# 1. 设置报警阈值
-DISK_THRESHOLD="${DISK_THRESHOLD:-80}" # 磁盘超80%报警
-MEM_THRESHOLD="${MEM_THRESHOLD:-90}"   # 内存超90%报警
-WEB_PORT="${WEB_PORT:-8080}"           # 检查8080端口
-ALERT_LOG="out/alert.log"              # 报警记录写这里
-mkdir -p out
-
-# 2. 定义日志打印工具
-log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %T')" "$*"; }
-alert() {
-  local msg="$*"
-  log "ALERT: $msg"
-  printf '[%s] ALERT: %s\n' "$(date '+%Y-%m-%d %T')" "$msg" >> "$ALERT_LOG"
+usage() {
+  echo "用法: $0 [-h|--help]"
+  echo "巡检磁盘、内存、web 容器和端口"
+  echo "退出码: 0 正常; 1 异常; 2 参数错误"
 }
 
-# 3. 支持 --help 提示
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  echo "用法: $0"
-  echo "巡检磁盘、内存、web容器、端口状态。"
-  echo "退出码: 0 全部正常; 1 有异常"
+if (( $# == 1 )) && [[ $1 == -h || $1 == --help ]]; then
+  usage
   exit 0
 fi
+if (( $# )); then usage >&2; exit 2; fi
 
-rc=0 # 准备一个变量记录状态，0代表没事，1代表出事
+cd -- "$(dirname -- "$0")"
+export LC_ALL=C
 
-# 4. 检查磁盘
-use=$(df -P / | awk 'NR==2{gsub(/%/,"",$5); print $5}')
-log "磁盘使用率: ${use}%"
-if [[ "$use" -gt "$DISK_THRESHOLD" ]]; then
-  alert "磁盘 ${use}% 超过阈值 ${DISK_THRESHOLD}%"
+die() { echo "巡检失败: $*" >&2; exit 1; }
+
+# 1. 读取配置文件
+[[ -r .env ]] || die '请先执行 ./init.sh 生成 .env'
+
+unset WEB_PORT DISK_THRESHOLD MEM_THRESHOLD ALERT_LOG
+
+while IFS='=' read -r key value || [[ -n $key ]]; do
+  case "$key" in
+    WEB_PORT|DISK_THRESHOLD|MEM_THRESHOLD|ALERT_LOG)
+      printf -v "$key" '%s' "${value%$'\r'}" ;;
+  esac
+done < .env
+
+[[ ${ALERT_LOG:-} != /* && -n ${ALERT_LOG:-} && $ALERT_LOG != *..* ]] ||
+  die 'ALERT_LOG 应为相对路径且不含 ..'
+
+mkdir -p -- "$(dirname -- "$ALERT_LOG")" ||
+  die '无法创建告警目录'
+
+# 2. 定义日志及告警函数
+rc=0
+
+log() {
+  printf '[%s] %s\n' "$(date '+%F %T')" "$*"
+}
+
+alert() {
   rc=1
-fi
+  log "ALERT: $*"
+  log "ALERT: $*" >> "$ALERT_LOG" ||
+    die "无法写入 $ALERT_LOG"
+}
 
-# 5. 检查内存
-mem=$(free | awk '/Mem:/{printf "%d", $3/$2*100}')
-# 如果上面抓取不到，换一种兼容写法
-if [[ -z "$mem" || "$mem" == "0" ]]; then
-  mem=$(free | awk 'NR==2{printf "%d", $3/$2*100}')
-fi
-log "内存使用率: ${mem}%"
-if [[ "$mem" -gt "$MEM_THRESHOLD" ]]; then
-  alert "内存 ${mem}% 超过阈值 ${MEM_THRESHOLD}%"
-  rc=1
-fi
+# 3. 检查配置参数是否合法
+for key in DISK_THRESHOLD MEM_THRESHOLD WEB_PORT; do
+  value=${!key:-}
+  max=100
+  if [[ $key == WEB_PORT ]]; then max=65535; fi
+  if [[ ! $value =~ ^[1-9][0-9]{0,4}$ ]] || (( value > max )); then
+    alert "$key 缺失或超出 1–$max"
+    exit 1
+  fi
+done
 
-# 6. 检查容器
-if command -v docker >/dev/null 2>&1; then
-  if docker compose ps --status running 2>/dev/null | grep -q web; then
-    log "web 容器运行中"
-  else
-    alert "web 容器未运行"
-    rc=1
+# 4. 检查磁盘使用率
+if use=$(df -P / | awk 'NR==2 {sub(/%$/,"",$5); print $5}') && [[ $use =~ ^[0-9]+$ ]]; then
+  log "磁盘使用率: $use%"
+  if (( use > DISK_THRESHOLD )); then
+    alert "磁盘 $use% 超过阈值 $DISK_THRESHOLD%"
   fi
 else
-  alert "未找到 Docker 命令，请检查 Docker 是否安装"
-  rc=1
+  alert "磁盘采集失败"
 fi
 
-# 7. 检查端口
-if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${WEB_PORT}$"; then
-  log "端口 ${WEB_PORT} 监听中"
+# 5. 检查内存使用率
+if mem=$(free | awk '/^Mem:/ && $2>0 && $3~/^[0-9]+$/ {printf "%d",$3/$2*100}') && [[ $mem =~ ^[0-9]+$ ]]; then
+  log "内存使用率: $mem%"
+  if (( mem > MEM_THRESHOLD )); then
+    alert "内存 $mem% 超过阈值 $MEM_THRESHOLD%"
+  fi
 else
-  alert "端口 ${WEB_PORT} 未监听"
-  rc=1
+  alert "内存采集失败"
 fi
 
-# 8. 结局
-if [[ $rc -eq 0 ]]; then
-  log "巡检通过，全部正常"
+# 6. 检查 web 容器
+if ! services=$(docker compose ps --services --status running); then
+  alert "无法查询 Docker Compose 状态"
+elif grep -Fxq web <<< "$services"; then
+  log "web 容器运行中"
 else
-  log "巡检发现异常，详见 $ALERT_LOG"
+  alert "web 容器未运行"
 fi
 
-exit $rc
+# 7. 检查端口监听
+if ! sockets=$(ss -H -ltn); then
+  alert "无法查询 TCP 监听端口"
+elif awk -v p=":$WEB_PORT" '$4 ~ (p "$"){ok=1} END{exit !ok}' <<< "$sockets"; then
+  log "端口 $WEB_PORT 监听中"
+else
+  alert "端口 $WEB_PORT 未监听"
+fi
+
+# 8. 输出巡检结果
+if (( rc )); then
+  log "巡检异常，详见 $ALERT_LOG"
+else
+  log "巡检通过"
+fi
+
+exit "$rc"
