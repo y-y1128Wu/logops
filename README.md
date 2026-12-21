@@ -1,11 +1,5 @@
 # LogOps 日志分析服务
 
-## 测试命令
-1. `./init.sh`
-2. `./deploy.sh`
-3. `./analyze.sh`
-# LogOps 日志分析服务
-
 一键交付：基于 Shell 与 Docker 的学院网站访问报告系统。clone 后一条命令完成初始化、部署、分析与巡检。
 
 ## 环境要求
