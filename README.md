@@ -8,7 +8,7 @@
 
 ## 快速开始（三条命令）
 ```bash
-git clone https://github.com/y-j1128Wu/logops.git && cd logops
+git clone https://github.com/y-y1128Wu/logops.git && cd logops
 ./init.sh
 ./deploy.sh
 ```
